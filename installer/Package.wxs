@@ -1,0 +1,83 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package Name="Glance" Manufacturer="dovletix" Language="1049" Codepage="1251"
+           Version="$(var.Version)" UpgradeCode="A9D4821E-3B61-4F7E-9A55-71B8D63E2C11"
+           Scope="perMachine" InstallerVersion="500">
+    <SummaryInformation Description="Glance — панель метрик поверх рабочего стола" Codepage="1251" />
+    <MajorUpgrade Schedule="afterInstallExecute" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="Уже установлена более новая версия Glance." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon" SourceFile="$(var.Payload)\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/dovletix/Glance" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/dovletix/Glance" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <Property Id="SMARTAPPCONTROL">
+      <RegistrySearch Id="SmartAppControlState" Root="HKLM" Key="SYSTEM\CurrentControlSet\Control\CI\Policy"
+                      Name="VerifiedAndReputablePolicyState" Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition="Installed OR NOT (SMARTAPPCONTROL = &quot;#1&quot;)"
+            Message="Windows не даст запустить Glance: на этом компьютере включено «Интеллектуальное управление приложениями» (Smart App Control). Оно пропускает только программы с платной цифровой подписью, а у Glance её нет. Чтобы установить Glance, выключите его: Пуск &gt; Безопасность Windows &gt; Управление приложениями/браузером &gt; Параметры интеллектуального управления приложениями &gt; Выкл. Затем запустите установку снова. Обычная защита Windows (антивирус Microsoft Defender) при этом продолжит работать." />
+
+    <util:CloseApplication Id="CloseGlance" Target="Glance.exe" TerminateProcess="0" RebootPrompt="no" />
+
+    <UI>
+      <ui:WixUI Id="WixUI_Minimal" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApplication"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+    </UI>
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.Payload)\License.rtf" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Запустить Glance" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#AppExe]" />
+    <CustomAction Id="LaunchApplication" BinaryRef="Wix4UtilCA_X64" DllEntry="WixShellExec" Impersonate="yes" />
+
+    <SetProperty Id="RemoveScheduledTask" Value="&quot;[SystemFolder]schtasks.exe&quot; /Delete /TN Glance /F"
+                 Before="RemoveScheduledTask" Sequence="execute"
+                 Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    <CustomAction Id="RemoveScheduledTask" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Glance">
+        <Component Id="App">
+          <File Id="AppExe" Source="$(var.Payload)\Glance.exe" KeyPath="yes">
+            <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Glance" Description="Панель метрик Glance"
+                      WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" Advertise="no" />
+            <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="Glance" Description="Панель метрик Glance"
+                      WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" Advertise="no" />
+          </File>
+        </Component>
+        <Component Id="AppConfig"><File Source="$(var.Payload)\Glance.exe.config" /></Component>
+        <Component Id="RegisterTask"><File Source="$(var.Payload)\register-task.ps1" /></Component>
+        <Component Id="OpenVbs"><File Source="$(var.Payload)\open.vbs" /></Component>
+        <Component Id="License"><File Source="$(var.Payload)\LICENSE" /></Component>
+        <Directory Id="GlanceFontsFolder" Name="fonts">
+          <Component Id="FontRegular"><File Source="$(var.Payload)\fonts\Roboto-Regular.ttf" /></Component>
+          <Component Id="FontBold"><File Source="$(var.Payload)\fonts\Roboto-Bold.ttf" /></Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+    <StandardDirectory Id="SystemFolder" />
+
+    <Feature Id="Complete" Title="Glance">
+      <ComponentRef Id="App" />
+      <ComponentRef Id="AppConfig" />
+      <ComponentRef Id="RegisterTask" />
+      <ComponentRef Id="OpenVbs" />
+      <ComponentRef Id="License" />
+      <ComponentRef Id="FontRegular" />
+      <ComponentRef Id="FontBold" />
+    </Feature>
+
+    <InstallExecuteSequence>
+      <Custom Action="RemoveScheduledTask" Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

@@ -3,3 +3,6 @@ Glance.next.exe
 task-setup.txt
 *.log
 preview.png
+installer/obj/
+installer/dist/
+*.msi

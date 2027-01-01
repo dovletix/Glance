@@ -2,1248 +2,17 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
-using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
 namespace Glance
 {
-    static class Program
-    {
-        [STAThread]
-        static void Main()
-        {
-            bool createdNew;
-            using (Mutex mutex = new Mutex(true, @"Local\DovleGlanceMetrics", out createdNew))
-            {
-                if (!createdNew) return;
-                try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; }
-                catch { }
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                AppFonts.Load();
-                Application.Run(new MainForm());
-                GC.KeepAlive(mutex);
-            }
-        }
-    }
-
-    sealed class Ease
-    {
-        public double Value;
-        public bool On;
-        public void Toward(double target, double dt)
-        {
-            if (!On)
-            {
-                Value = target;
-                On = true;
-                return;
-            }
-            if (dt <= 0) return;
-            double k = 1.0 - Math.Exp(-dt / 0.22);
-            Value = Value + (target - Value) * k;
-            if (Math.Abs(target - Value) < 0.05) Value = target;
-        }
-
-        public void TowardIn(double target, double dt)
-        {
-            if (!On)
-            {
-                Value = 0;
-                On = true;
-            }
-            if (dt <= 0) return;
-            double k = 1.0 - Math.Exp(-dt / 0.13);
-            Value = Value + (target - Value) * k;
-            if (Math.Abs(target - Value) < 0.008) Value = target;
-        }
-    }
-
-    sealed class Rank
-    {
-        public string Text = "";
-        public double Share;
-        public double Sort;
-    }
-
-    sealed class RankBoard
-    {
-        public readonly List<Rank>[] Rows = new List<Rank>[6];
-
-        public RankBoard()
-        {
-            for (int i = 0; i < 6; i++) Rows[i] = new List<Rank>();
-        }
-    }
-
-    sealed class Ring
-    {
-        public float[] V = new float[80];
-        public int N;
-        public int I;
-        public void Push(float x)
-        {
-            V[I] = x;
-            I = (I + 1) % V.Length;
-            if (N < V.Length) N++;
-        }
-    }
-
-    sealed class Snapshot
-    {
-        public DateTime TakenUtc;
-        public bool HasCpu;
-        public double Cpu;
-        public bool HasRam;
-        public double RamPct;
-        public double RamUsed;
-        public double RamTotal;
-        public bool HasGpu;
-        public double Gpu;
-        public bool HasTemp;
-        public int Temp;
-        public bool HasVram;
-        public double VramPct;
-        public double VramUsed;
-        public double VramTotal;
-        public string GpuName = "";
-        public bool HasDisk;
-        public double DiskBusy;
-        public double DiskMBs;
-        public bool HasNet;
-        public double Down;
-        public double Up;
-        public string NetName = "";
-        public List<string> Grabbers = new List<string>();
-        public List<FlowHit> Flows = new List<FlowHit>();
-        public List<string> Hung = new List<string>();
-        public List<string> TopName = new List<string>();
-        public List<double> TopPct = new List<double>();
-        public List<string> MemName = new List<string>();
-        public List<double> MemMb = new List<double>();
-        public RankBoard Ranks = new RankBoard();
-    }
-
-    sealed class FlowHit
-    {
-        public uint Pid;
-        public string Name = "";
-        public double Down;
-        public double Up;
-    }
-
-    sealed class MainForm : Form
-    {
-        const int BaseW = 440;
-        const int BaseH = 800;
-        const int HotkeyId = 1;
-
-        readonly object gate = new object();
-        Snapshot current = new Snapshot();
-        readonly Ring cpuRing = new Ring();
-        readonly Ring ramRing = new Ring();
-        readonly Ring gpuRing = new Ring();
-        readonly Ring diskRing = new Ring();
-        readonly Ease cpuEase = new Ease();
-        readonly Ease ramEase = new Ease();
-        readonly Ease ramUsedEase = new Ease();
-        readonly Ease gpuEase = new Ease();
-        readonly Ease tempEase = new Ease();
-        readonly Ease vramEase = new Ease();
-        readonly Ease vramUsedEase = new Ease();
-        readonly Ease diskEase = new Ease();
-        readonly Ease diskIoEase = new Ease();
-        readonly Ease downEase = new Ease();
-        readonly Ease upEase = new Ease();
-        readonly Dictionary<string, Ease> flowDownEase = new Dictionary<string, Ease>();
-        readonly Dictionary<string, Ease> flowUpEase = new Dictionary<string, Ease>();
-        DateTime lastFrame = DateTime.MinValue;
-        DateTime lastHist = DateTime.MinValue;
-        DateTime hintUntil = DateTime.MinValue;
-        string hint = "";
-
-        Thread worker;
-        volatile bool stop;
-        float scale = 1f;
-        bool clickThrough;
-        bool hasPos;
-        int savedX;
-        int savedY;
-        bool wantTop = true;
-        bool dragging;
-        Point dragOffset;
-        Rectangle closeRect;
-        readonly Rectangle[] barHit = new Rectangle[6];
-        readonly Rectangle[] listHit = new Rectangle[6];
-        readonly Rectangle[] overlayBox = new Rectangle[6];
-        readonly bool[] overlayOn = new bool[6];
-        readonly Color[] overlayAccent = new Color[6];
-        readonly Ease[] openEase = new Ease[] { new Ease(), new Ease(), new Ease(), new Ease(), new Ease(), new Ease() };
-        int hover = -1;
-        System.Windows.Forms.Timer uiTimer;
-
-        Font titleFont;
-        Font labelFont;
-        Font valueFont;
-        Font smallFont;
-        Font tinyFont;
-        StringFormat textFormat;
-
-        readonly Color bg = Color.FromArgb(14, 16, 22);
-        readonly Color text = Color.FromArgb(236, 238, 244);
-        readonly Color muted = Color.FromArgb(148, 156, 174);
-        readonly Color ok = Color.FromArgb(61, 214, 140);
-        readonly Color warn = Color.FromArgb(245, 196, 81);
-        readonly Color bad = Color.FromArgb(255, 92, 122);
-        readonly Color barBg = Color.FromArgb(38, 42, 56);
-        readonly Color line = Color.FromArgb(46, 50, 66);
-
-        ContextMenuStrip menu;
-        ToolStripMenuItem miTop;
-        ToolStripMenuItem miClick;
-        ToolStripMenuItem miAuto;
-
-        static readonly CultureInfo Ru = CultureInfo.GetCultureInfo("ru-RU");
-
-        public MainForm()
-        {
-            LoadSettings();
-            FormBorderStyle = FormBorderStyle.None;
-            StartPosition = FormStartPosition.Manual;
-            ShowInTaskbar = true;
-            TopMost = wantTop;
-            BackColor = bg;
-            ForeColor = text;
-            Text = "Метрики";
-            AutoScaleMode = AutoScaleMode.None;
-            MinimumSize = new Size(200, 200);
-            ClientSize = new Size(BaseW, BaseH);
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            UpdateStyles();
-            BuildMenu();
-
-            uiTimer = new System.Windows.Forms.Timer();
-            uiTimer.Interval = 32;
-            uiTimer.Tick += delegate { Invalidate(); };
-            uiTimer.Start();
-        }
-
-        protected override CreateParams CreateParams
-        {
-            get
-            {
-                CreateParams cp = base.CreateParams;
-                cp.ClassStyle |= 0x20000;
-                return cp;
-            }
-        }
-
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            int dpi = (int)GetDpiForWindow(Handle);
-            if (dpi <= 0) dpi = 96;
-            ApplyDpi(dpi);
-            RegisterHotKey(Handle, HotkeyId, 0x0001 | 0x0002 | 0x4000, 0x47);
-        }
-
-        protected override void OnShown(EventArgs e)
-        {
-            base.OnShown(e);
-            if (hasPos)
-            {
-                Location = new Point(savedX, savedY);
-                if (!VisibleEnough()) Place(LeftScreen());
-            }
-            else
-            {
-                Place(LeftScreen());
-            }
-            if (clickThrough) ApplyClickThrough(true);
-            if (IsAdmin())
-            {
-                Thread boot = new Thread(MaintainAutostart);
-                boot.IsBackground = true;
-                boot.Start();
-            }
-            if (worker == null)
-            {
-                worker = new Thread(WorkerLoop);
-                worker.IsBackground = true;
-                worker.Priority = ThreadPriority.AboveNormal;
-                worker.Start();
-            }
-        }
-
-        protected override void OnDpiChanged(DpiChangedEventArgs e)
-        {
-            base.OnDpiChanged(e);
-            ApplyDpi(e.DeviceDpiNew);
-        }
-
-        protected override void OnFormClosing(FormClosingEventArgs e)
-        {
-            stop = true;
-            SaveSettings();
-            try { UnregisterHotKey(Handle, HotkeyId); } catch { }
-            base.OnFormClosing(e);
-        }
-
-        protected override void WndProc(ref Message m)
-        {
-            if (m.Msg == 0x0312 && m.WParam.ToInt32() == HotkeyId)
-            {
-                clickThrough = !clickThrough;
-                ApplyClickThrough(clickThrough);
-                hint = clickThrough ? "Клики проходят сквозь окно" : "Клики снова ловит окно";
-                hintUntil = DateTime.UtcNow.AddSeconds(2.5);
-                SaveSettings();
-                Invalidate();
-            }
-            base.WndProc(ref m);
-        }
-
-        void ApplyDpi(int dpi)
-        {
-            float next = dpi / 96f;
-            if (next < 0.75f) next = 1f;
-            if (titleFont != null && Math.Abs(next - scale) < 0.02f) return;
-            scale = next;
-            if (menu != null) menu.Font = SystemFonts.MenuFont;
-            DisposeFont(ref titleFont);
-            DisposeFont(ref labelFont);
-            DisposeFont(ref valueFont);
-            DisposeFont(ref smallFont);
-            DisposeFont(ref tinyFont);
-            AppFonts.Load();
-            titleFont = Mk(20f, FontStyle.Bold);
-            labelFont = Mk(13f, FontStyle.Regular);
-            valueFont = Mk(26f, FontStyle.Bold);
-            smallFont = Mk(16f, FontStyle.Regular);
-            tinyFont = Mk(13f, FontStyle.Regular);
-            if (menu != null) menu.Font = labelFont;
-            ClientSize = new Size(S(BaseW), S(BaseH));
-        }
-
-        Font Mk(float px, FontStyle style)
-        {
-            return AppFonts.Make(px * scale, style);
-        }
-
-        void DrawUi(Graphics g, string s, Font font, Rectangle r, Color color, TextFormatFlags flags)
-        {
-            if (string.IsNullOrEmpty(s) || font == null) return;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            using (SolidBrush brush = new SolidBrush(color))
-                g.DrawString(s, font, brush, r, textFormat);
-        }
-
-        static void DisposeFont(ref Font f)
-        {
-            if (f != null) { f.Dispose(); f = null; }
-        }
-
-        int S(int px)
-        {
-            return (int)Math.Round(px * scale);
-        }
-
-        void BuildMenu()
-        {
-            menu = new ContextMenuStrip();
-            menu.Items.Add("На левый монитор", null, delegate { Place(LeftScreen()); });
-            menu.Items.Add("На основной монитор", null, delegate { Place(Screen.PrimaryScreen); });
-            menu.Items.Add("На правый монитор", null, delegate { Place(RightScreen()); });
-            menu.Items.Add(new ToolStripSeparator());
-            miTop = new ToolStripMenuItem("Поверх всех окон");
-            miTop.Click += delegate { TopMost = !TopMost; wantTop = TopMost; SaveSettings(); };
-            menu.Items.Add(miTop);
-            miClick = new ToolStripMenuItem("Пропускать клики");
-            miClick.Click += delegate
-            {
-                clickThrough = !clickThrough;
-                ApplyClickThrough(clickThrough);
-                SaveSettings();
-            };
-            menu.Items.Add(miClick);
-            miAuto = new ToolStripMenuItem("Запускать с Windows");
-            miAuto.Click += delegate { SetAutostart(!IsAutostart()); };
-            menu.Items.Add(miAuto);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Диспетчер задач", null, delegate { try { Process.Start("taskmgr.exe"); } catch { } });
-            menu.Items.Add("Закрыть", null, delegate { Close(); });
-            menu.Opening += delegate
-            {
-                miTop.Checked = TopMost;
-                miClick.Checked = clickThrough;
-                miAuto.Checked = IsAutostart();
-            };
-            ContextMenuStrip = menu;
-            textFormat = new StringFormat();
-            textFormat.Alignment = StringAlignment.Near;
-            textFormat.LineAlignment = StringAlignment.Center;
-            textFormat.Trimming = StringTrimming.EllipsisCharacter;
-            textFormat.FormatFlags = StringFormatFlags.NoWrap;
-        }
-
-        void ApplyClickThrough(bool on)
-        {
-            if (!IsHandleCreated) return;
-            if (on) Opacity = 0.96;
-            IntPtr style = GetWindowLongPtrW(Handle, -20);
-            long s = style.ToInt64();
-            if (on) s |= 0x20L;
-            else s &= ~0x20L;
-            SetWindowLongPtrW(Handle, -20, new IntPtr(s));
-            if (!on) Opacity = 1;
-        }
-
-        void Place(Screen screen)
-        {
-            if (screen == null) screen = Screen.PrimaryScreen;
-            Rectangle wa = screen.WorkingArea;
-            int x;
-            if (screen.Bounds.X < Screen.PrimaryScreen.Bounds.X) x = wa.Right - Width - S(16);
-            else if (screen.Bounds.Right > Screen.PrimaryScreen.Bounds.Right) x = wa.Left + S(16);
-            else x = wa.Right - Width - S(16);
-            int y = wa.Top + S(16);
-            Location = new Point(x, y);
-            SaveSettings();
-        }
-
-        static Screen LeftScreen()
-        {
-            Screen best = null;
-            foreach (Screen s in Screen.AllScreens)
-            {
-                if (s.Bounds.X < 0 && (best == null || s.Bounds.X < best.Bounds.X)) best = s;
-            }
-            return best ?? Screen.PrimaryScreen;
-        }
-
-        static Screen RightScreen()
-        {
-            Screen best = null;
-            foreach (Screen s in Screen.AllScreens)
-            {
-                if (s.Bounds.X > 0 && !s.Primary && (best == null || s.Bounds.X > best.Bounds.X)) best = s;
-            }
-            return best ?? Screen.PrimaryScreen;
-        }
-
-        bool VisibleEnough()
-        {
-            Rectangle me = new Rectangle(Location, Size);
-            foreach (Screen s in Screen.AllScreens)
-            {
-                Rectangle inter = Rectangle.Intersect(me, s.WorkingArea);
-                if (inter.Width > 80 && inter.Height > 80) return true;
-            }
-            return false;
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            if (e.Button == MouseButtons.Left && closeRect.Contains(e.Location))
-            {
-                Close();
-                return;
-            }
-            if (e.Button == MouseButtons.Left)
-            {
-                dragging = true;
-                dragOffset = e.Location;
-            }
-            base.OnMouseDown(e);
-        }
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            if (dragging)
-            {
-                Point screen = PointToScreen(e.Location);
-                Location = new Point(screen.X - dragOffset.X, screen.Y - dragOffset.Y);
-            }
-            else
-            {
-                hover = HitSection(e.Location);
-            }
-            Cursor = closeRect.Contains(e.Location) ? Cursors.Hand : Cursors.SizeAll;
-            base.OnMouseMove(e);
-        }
-
-        protected override void OnMouseUp(MouseEventArgs e)
-        {
-            if (dragging)
-            {
-                dragging = false;
-                SaveSettings();
-                hover = HitSection(e.Location);
-            }
-            base.OnMouseUp(e);
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            if (!dragging) hover = -1;
-            base.OnMouseLeave(e);
-        }
-
-        int HitSection(Point p)
-        {
-            for (int i = 0; i < listHit.Length; i++)
-            {
-                if (!listHit[i].IsEmpty && listHit[i].Contains(p)) return i;
-            }
-            for (int i = 0; i < barHit.Length; i++)
-            {
-                if (!barHit[i].IsEmpty && barHit[i].Contains(p)) return i;
-            }
-            return -1;
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(bg);
-            if (titleFont == null) return;
-
-            Snapshot snap;
-            lock (gate) snap = current;
-            Remember(snap);
-            Follow(snap);
-
-            Color stripe = ok;
-            if (snap.Hung.Count > 0) stripe = bad;
-            else
-            {
-                double worst = 0;
-                if (snap.HasCpu && cpuEase.Value > worst) worst = cpuEase.Value;
-                if (snap.HasRam && ramEase.Value > worst) worst = ramEase.Value;
-                if (snap.HasGpu && gpuEase.Value > worst) worst = gpuEase.Value;
-                if (snap.HasVram && vramEase.Value > worst) worst = vramEase.Value;
-                if (snap.HasDisk && diskEase.Value > worst) worst = diskEase.Value;
-                if (snap.HasTemp && tempEase.Value >= 88) worst = 100;
-                stripe = Level(worst);
-                bool netHotStripe = snap.HasNet && (snap.Down >= 5 || snap.Up >= 5 || downEase.Value >= 5 || upEase.Value >= 5);
-                if (netHotStripe && worst < 75) stripe = warn;
-            }
-            using (SolidBrush b = new SolidBrush(stripe))
-                g.FillRectangle(b, 0, 0, S(5), ClientSize.Height);
-
-            int x = S(18);
-            int w = ClientSize.Width - S(32);
-            DrawUi(g, "Метрики", titleFont, new Rectangle(x, S(12), w - S(40), S(28)), text,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-
-            int cs = S(22);
-            closeRect = new Rectangle(ClientSize.Width - S(18) - cs, S(14), cs, cs);
-            using (Pen p = new Pen(muted, Math.Max(1.4f, scale)))
-            {
-                g.DrawEllipse(p, closeRect);
-                int m = S(6);
-                g.DrawLine(p, closeRect.Left + m, closeRect.Top + m, closeRect.Right - m, closeRect.Bottom - m);
-                g.DrawLine(p, closeRect.Right - m, closeRect.Top + m, closeRect.Left + m, closeRect.Bottom - m);
-            }
-
-            string ageText = "";
-            Color ageColor = muted;
-            if (snap.TakenUtc == DateTime.MinValue)
-            {
-                ageText = "Сбор данных";
-            }
-            else
-            {
-                double age = (DateTime.UtcNow - snap.TakenUtc).TotalSeconds;
-                if (age > 3)
-                {
-                    ageText = "Нет обновления " + ((int)age).ToString(CultureInfo.InvariantCulture) + " с";
-                    ageColor = bad;
-                }
-                else ageText = "Обновляется";
-            }
-            if (DateTime.UtcNow < hintUntil) ageText = hint;
-            DrawUi(g, ageText, tinyFont, new Rectangle(x, S(38), w, S(16)), ageColor,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-
-            int y = S(76);
-            y = DrawMetric(g, x, y, w, "Процессор", snap.HasCpu ? Pct(cpuEase.Value) : "н/д", snap.HasCpu ? (double?)cpuEase.Value : null, cpuRing, text, 0, snap);
-            string ramVal = snap.HasRam ? Pct(ramEase.Value) + "   " + Gb(ramUsedEase.Value) + " / " + Gb(snap.RamTotal) + " ГБ" : "н/д";
-            y = DrawMetric(g, x, y, w, "Память", ramVal, snap.HasRam ? (double?)ramEase.Value : null, ramRing, text, 1, snap);
-
-            string gpuLabel = "Чип";
-            if (!string.IsNullOrEmpty(snap.GpuName)) gpuLabel = "Чип  ·  " + snap.GpuName;
-            string gpuVal = "н/д";
-            if (snap.HasGpu)
-            {
-                gpuVal = Pct(gpuEase.Value);
-                if (snap.HasTemp) gpuVal += "   " + ((int)Math.Round(tempEase.Value)).ToString(CultureInfo.InvariantCulture) + "°C";
-            }
-            y = DrawMetric(g, x, y, w, gpuLabel, gpuVal, snap.HasGpu ? (double?)gpuEase.Value : null, gpuRing, text, 2, snap);
-
-            string vramVal = snap.HasVram ? Pct(vramEase.Value) + "   " + Gb(vramUsedEase.Value) + " / " + Gb(snap.VramTotal) + " ГБ" : "н/д";
-            y = DrawMetric(g, x, y, w, "Видеопамять", vramVal, snap.HasVram ? (double?)vramEase.Value : null, null, text, 3, snap);
-
-            string diskVal = "н/д";
-            if (snap.HasDisk) diskVal = Pct(diskEase.Value) + "   " + Num(diskIoEase.Value) + " МБ/с";
-            y = DrawMetric(g, x, y, w, "Диск", diskVal, snap.HasDisk ? (double?)diskEase.Value : null, diskRing, text, 4, snap);
-
-            string netVal = "н/д";
-            if (snap.HasNet) netVal = "↓ " + Num(downEase.Value) + "   ↑ " + Num(upEase.Value) + " Мбит/с";
-            bool netHot = snap.HasNet && (snap.Down >= 5 || snap.Up >= 5 || downEase.Value >= 5 || upEase.Value >= 5);
-            y = DrawMetric(g, x, y, w, "Сеть", netVal, null, null, netHot ? warn : text, 5, snap);
-            if (snap.HasNet && !string.IsNullOrEmpty(snap.NetName))
-            {
-                DrawUi(g, snap.NetName, tinyFont, new Rectangle(x, y - S(18), w, S(16)), muted,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-            }
-            if (snap.Flows != null && snap.Flows.Count > 0)
-            {
-                y += S(10);
-                int limit = snap.Flows.Count > 3 ? 3 : snap.Flows.Count;
-                for (int i = 0; i < limit; i++)
-                {
-                    FlowHit f = snap.Flows[i];
-                    double d = f.Down;
-                    double u = f.Up;
-                    string key = f.Pid.ToString(CultureInfo.InvariantCulture);
-                    Ease ed;
-                    Ease eu;
-                    if (flowDownEase.TryGetValue(key, out ed) && ed.On) d = ed.Value;
-                    if (flowUpEase.TryGetValue(key, out eu) && eu.On) u = eu.Value;
-                    DrawUi(g, FlowText(f.Name, d, u), smallFont, new Rectangle(x, y, w, S(22)), warn,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-                    y += S(26);
-                }
-            }
-            else
-            {
-                if (snap.HasNet && (snap.Down >= 5 || downEase.Value >= 5))
-                {
-                    y += S(10);
-                    DrawUi(g, "Скачивание   " + Num(downEase.Value) + " Мбит/с", smallFont, new Rectangle(x, y, w, S(22)), warn,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-                    y += S(26);
-                }
-                if (snap.HasNet && (snap.Up >= 5 || upEase.Value >= 5))
-                {
-                    if (!(snap.Down >= 5 || downEase.Value >= 5)) y += S(10);
-                    DrawUi(g, "Отдача   " + Num(upEase.Value) + " Мбит/с", smallFont, new Rectangle(x, y, w, S(22)), warn,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-                    y += S(26);
-                }
-            }
-
-            y += S(18);
-            using (Pen sep = new Pen(line, 1f))
-                g.DrawLine(sep, x, y, x + w, y);
-            y += S(20);
-
-            Color hungColor = snap.Hung.Count > 0 ? bad : muted;
-            string hungTitle = snap.Hung.Count > 0 ? "Не отвечают  " + snap.Hung.Count.ToString(CultureInfo.InvariantCulture) : "Не отвечают";
-            DrawUi(g, hungTitle, labelFont, new Rectangle(x, y, w, S(18)), hungColor,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            y += S(20);
-            if (snap.Hung.Count == 0)
-            {
-                DrawUi(g, "Нет", smallFont, new Rectangle(x, y, w, S(20)), ok,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-                y += S(22);
-            }
-            else
-            {
-                int limit = snap.Hung.Count > 3 ? 3 : snap.Hung.Count;
-                for (int i = 0; i < limit; i++)
-                {
-                    DrawUi(g, snap.Hung[i], smallFont, new Rectangle(x, y, w, S(20)), bad,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-                    y += S(22);
-                }
-            }
-
-            y += S(22);
-            DrawUi(g, "Кто грузит процессор", labelFont, new Rectangle(x, y, w, S(18)), muted,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            y += S(20);
-            if (snap.TopName.Count == 0)
-            {
-                DrawUi(g, "Без явного лидера", smallFont, new Rectangle(x, y, w, S(20)), muted,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-                y += S(22);
-            }
-            else
-            {
-                int limit = snap.TopName.Count > 4 ? 4 : snap.TopName.Count;
-                for (int i = 0; i < limit; i++)
-                {
-                    Color c = Level(snap.TopPct[i]);
-                    string row = Pct(snap.TopPct[i]) + "   " + snap.TopName[i];
-                    DrawUi(g, row, smallFont, new Rectangle(x, y, w, S(20)), c,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-                    y += S(22);
-                }
-            }
-
-            y += S(22);
-            DrawUi(g, "Кто грузит память", labelFont, new Rectangle(x, y, w, S(18)), muted,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            y += S(20);
-            if (snap.MemName.Count == 0)
-            {
-                DrawUi(g, "Без явного лидера", smallFont, new Rectangle(x, y, w, S(20)), muted,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-                y += S(22);
-            }
-            else
-            {
-                int limit = snap.MemName.Count > 4 ? 4 : snap.MemName.Count;
-                for (int i = 0; i < limit; i++)
-                {
-                    double share = 0;
-                    if (snap.RamTotal > 0.1) share = snap.MemMb[i] / (snap.RamTotal * 1024.0) * 100.0;
-                    string row = MemText(snap.MemMb[i]) + "   " + snap.MemName[i];
-                    DrawUi(g, row, smallFont, new Rectangle(x, y, w, S(20)), Level(share),
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-                    y += S(22);
-                }
-            }
-
-            int need = y + S(18);
-            if (Math.Abs(ClientSize.Height - need) > 2)
-                ClientSize = new Size(ClientSize.Width, need);
-            DrawOverlays(g, snap);
-            bool moving = false;
-            for (int i = 0; i < openEase.Length; i++)
-            {
-                double target = i == hover ? 1 : 0;
-                if (Math.Abs(openEase[i].Value - target) > 0.01) moving = true;
-            }
-            if (uiTimer != null) uiTimer.Interval = moving ? 8 : 32;
-        }
-
-        int DrawMetric(Graphics g, int x, int y, int w, string label, string value, double? bar, Ring ring, Color valueColor, int section, Snapshot snap)
-        {
-            DrawUi(g, label, labelFont, new Rectangle(x, y, w, S(16)), muted,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-            int sparkW = S(86);
-            int valueW = w;
-            if (ring != null && ring.N > 1) valueW = w - sparkW - S(8);
-            DrawUi(g, value, valueFont, new Rectangle(x, y + S(16), valueW, S(30)), valueColor,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-            if (ring != null && ring.N > 1)
-            {
-                Color c = bar.HasValue ? Level(bar.Value) : muted;
-                DrawSpark(g, new Rectangle(x + w - sparkW, y + S(18), sparkW, S(26)), ring, c);
-            }
-            int barY = y + S(48);
-            Rectangle barRect = new Rectangle(x, barY, w, S(7));
-            using (SolidBrush bb = new SolidBrush(barBg))
-                FillRound(g, bb, barRect, S(3));
-            if (bar.HasValue)
-            {
-                double pct = bar.Value;
-                if (pct < 0) pct = 0;
-                if (pct > 100) pct = 100;
-                int fill = (int)Math.Round(barRect.Width * (pct / 100.0));
-                if (fill > 0)
-                {
-                    Rectangle fr = new Rectangle(barRect.X, barRect.Y, Math.Max(fill, S(6)), barRect.Height);
-                    using (SolidBrush fb = new SolidBrush(Level(pct)))
-                        FillRound(g, fb, fr, S(3));
-                }
-            }
-            Rectangle hit = barRect;
-            hit.Inflate(0, S(12));
-            barHit[section] = hit;
-            listHit[section] = Rectangle.Empty;
-            overlayOn[section] = false;
-            double open = openEase[section].Value;
-            int full = RevealFull(snap, section);
-            if (open > 0.01 && full > 0)
-            {
-                int vis = (int)Math.Round(full * open);
-                if (vis < 1) vis = 1;
-                if (vis > full) vis = full;
-                Rectangle box = new Rectangle(x, barRect.Bottom + S(8), w, full);
-                int maxBottom = ClientSize.Height - S(8);
-                if (box.Bottom > maxBottom && maxBottom - box.Y < full)
-                    box.Y = Math.Max(S(8), maxBottom - full);
-                overlayBox[section] = box;
-                overlayOn[section] = true;
-                overlayAccent[section] = bar.HasValue ? Level(bar.Value < 0 ? 0 : bar.Value) : valueColor;
-                Rectangle list = new Rectangle(box.X, box.Y, box.Width, vis);
-                list.Y -= S(12);
-                list.Height += S(12);
-                listHit[section] = list;
-            }
-            return y + S(80);
-        }
-
-        void DrawOverlays(Graphics g, Snapshot snap)
-        {
-            for (int i = 0; i < overlayOn.Length; i++)
-            {
-                if (!overlayOn[i]) continue;
-                double open = openEase[i].Value;
-                int full = overlayBox[i].Height;
-                int vis = (int)Math.Round(full * open);
-                if (vis < 1) vis = 1;
-                if (vis > full) vis = full;
-                List<Rank> rows = snap.Ranks == null ? null : snap.Ranks.Rows[i];
-                int count = rows == null ? 0 : rows.Count;
-                if (count > 5) count = 5;
-                Rectangle clip = overlayBox[i];
-                clip.Height = vis + S(6);
-                clip.Inflate(S(6), 0);
-                g.SetClip(clip);
-                DrawReveal(g, overlayBox[i], rows, count, overlayAccent[i]);
-            }
-        }
-
-        int RevealFull(Snapshot snap, int section)
-        {
-            List<Rank> rows = snap.Ranks == null ? null : snap.Ranks.Rows[section];
-            int count = rows == null ? 0 : rows.Count;
-            if (count > 5) count = 5;
-            int rowsH = count == 0 ? S(28) : count * S(26);
-            return rowsH + S(10) + S(14);
-        }
-
-        void DrawReveal(Graphics g, Rectangle box, List<Rank> rows, int count, Color accent)
-        {
-            Rectangle shade = box;
-            shade.Offset(0, S(4));
-            using (SolidBrush shadow = new SolidBrush(Color.FromArgb(120, 0, 0, 0)))
-                FillRound(g, shadow, shade, S(12));
-            g.SetClip(box, CombineMode.Intersect);
-            using (SolidBrush back = new SolidBrush(Color.FromArgb(20, 24, 36)))
-                FillRound(g, back, box, S(12));
-            using (SolidBrush mark = new SolidBrush(accent))
-                g.FillRectangle(mark, box.X + S(2), box.Y + S(12), S(3), Math.Max(0, box.Height - S(24)));
-            int ry = box.Top + S(10);
-            if (count == 0)
-            {
-                DrawUi(g, "Сейчас тихо", smallFont, new Rectangle(box.X + S(18), ry, box.Width - S(28), S(24)), muted,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            }
-            else
-            {
-                for (int i = 0; i < count; i++)
-                {
-                    Rank row = rows[i];
-                    Color c = row.Share < 0 ? text : Level(row.Share);
-                    DrawUi(g, row.Text, smallFont, new Rectangle(box.X + S(18), ry, box.Width - S(30), S(24)), c,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
-                    ry += S(26);
-                }
-            }
-            g.ResetClip();
-        }
-
-        void DrawSpark(Graphics g, Rectangle r, Ring ring, Color color)
-        {
-            if (ring.N < 2) return;
-            float min = 0f;
-            float max = 100f;
-            using (Pen p = new Pen(color, Math.Max(1.4f, scale)))
-            {
-                PointF[] pts = new PointF[ring.N];
-                for (int i = 0; i < ring.N; i++)
-                {
-                    int idx = (ring.I - ring.N + i + ring.V.Length) % ring.V.Length;
-                    float v = ring.V[idx];
-                    float t = (v - min) / (max - min);
-                    if (t < 0) t = 0;
-                    if (t > 1) t = 1;
-                    float px = r.Left + (r.Width - 1) * (i / (float)(ring.N - 1));
-                    float py = r.Bottom - 1 - t * (r.Height - 2);
-                    pts[i] = new PointF(px, py);
-                }
-                if (pts.Length >= 2) g.DrawLines(p, pts);
-            }
-        }
-
-        static void FillRound(Graphics g, Brush brush, Rectangle r, int radius)
-        {
-            if (r.Width <= 0 || r.Height <= 0) return;
-            int d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
-            if (d < 2)
-            {
-                g.FillRectangle(brush, r);
-                return;
-            }
-            using (GraphicsPath path = new GraphicsPath())
-            {
-                path.AddArc(r.X, r.Y, d, d, 180, 90);
-                path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-                path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-                path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-                path.CloseFigure();
-                g.FillPath(brush, path);
-            }
-        }
-
-        void Follow(Snapshot snap)
-        {
-            DateTime now = DateTime.UtcNow;
-            double dt = lastFrame == DateTime.MinValue ? 0 : (now - lastFrame).TotalSeconds;
-            lastFrame = now;
-            if (dt < 0) dt = 0;
-            if (dt > 0.25) dt = 0.25;
-            if (snap.HasCpu) cpuEase.Toward(snap.Cpu, dt);
-            if (snap.HasRam)
-            {
-                ramEase.Toward(snap.RamPct, dt);
-                ramUsedEase.Toward(snap.RamUsed, dt);
-            }
-            if (snap.HasGpu) gpuEase.Toward(snap.Gpu, dt);
-            if (snap.HasTemp) tempEase.Toward(snap.Temp, dt);
-            if (snap.HasVram)
-            {
-                vramEase.Toward(snap.VramPct, dt);
-                vramUsedEase.Toward(snap.VramUsed, dt);
-            }
-            if (snap.HasDisk)
-            {
-                diskEase.Toward(snap.DiskBusy, dt);
-                diskIoEase.Toward(snap.DiskMBs, dt);
-            }
-            if (snap.HasNet)
-            {
-                downEase.Toward(snap.Down, dt);
-                upEase.Toward(snap.Up, dt);
-            }
-            if (!dragging)
-            {
-                for (int i = 0; i < openEase.Length; i++)
-                    openEase[i].TowardIn(i == hover ? 1 : 0, dt);
-            }
-            Dictionary<string, bool> seen = new Dictionary<string, bool>();
-            if (snap.Flows != null)
-            {
-                for (int i = 0; i < snap.Flows.Count; i++)
-                {
-                    FlowHit f = snap.Flows[i];
-                    string key = f.Pid.ToString(CultureInfo.InvariantCulture);
-                    seen[key] = true;
-                    Ease ed;
-                    Ease eu;
-                    if (!flowDownEase.TryGetValue(key, out ed))
-                    {
-                        ed = new Ease();
-                        eu = new Ease();
-                        flowDownEase[key] = ed;
-                        flowUpEase[key] = eu;
-                    }
-                    else if (!flowUpEase.TryGetValue(key, out eu))
-                    {
-                        eu = new Ease();
-                        flowUpEase[key] = eu;
-                    }
-                    ed.Toward(f.Down, dt);
-                    eu.Toward(f.Up, dt);
-                }
-            }
-            if (seen.Count != flowDownEase.Count)
-            {
-                List<string> drop = new List<string>();
-                foreach (KeyValuePair<string, Ease> kv in flowDownEase)
-                {
-                    if (!seen.ContainsKey(kv.Key)) drop.Add(kv.Key);
-                }
-                for (int i = 0; i < drop.Count; i++)
-                {
-                    flowDownEase.Remove(drop[i]);
-                    flowUpEase.Remove(drop[i]);
-                }
-            }
-        }
-
-        void Remember(Snapshot snap)
-        {
-            if (snap.TakenUtc == DateTime.MinValue || snap.TakenUtc == lastHist) return;
-            lastHist = snap.TakenUtc;
-            if (snap.HasCpu) cpuRing.Push((float)snap.Cpu);
-            if (snap.HasRam) ramRing.Push((float)snap.RamPct);
-            if (snap.HasGpu) gpuRing.Push((float)snap.Gpu);
-            if (snap.HasDisk) diskRing.Push((float)snap.DiskBusy);
-        }
-
-        Color Level(double v)
-        {
-            if (v >= 90) return bad;
-            if (v >= 75) return warn;
-            return ok;
-        }
-
-        static string Pct(double v)
-        {
-            return ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture) + "%";
-        }
-
-        static string Gb(double v)
-        {
-            return v.ToString("0.0", Ru);
-        }
-
-        static string Num(double v)
-        {
-            return v.ToString("0.0", Ru);
-        }
-
-        static string MemText(double mb)
-        {
-            if (mb >= 1024) return (mb / 1024.0).ToString("0.0", Ru) + " ГБ";
-            return ((int)Math.Round(mb)).ToString(CultureInfo.InvariantCulture) + " МБ";
-        }
-
-        static string FlowText(string name, double down, double up)
-        {
-            if (string.IsNullOrEmpty(name)) name = "Процесс";
-            if (down >= 5 && up >= 5) return name + "   ↓ " + Num(down) + "   ↑ " + Num(up) + " Мбит/с";
-            if (down >= up) return name + "   ↓ " + Num(down) + " Мбит/с";
-            return name + "   ↑ " + Num(up) + " Мбит/с";
-        }
-
-        void WorkerLoop()
-        {
-            Sampler sampler = new Sampler();
-            int tick = 0;
-            while (!stop)
-            {
-                try
-                {
-                    bool processes = (tick % 2) == 0;
-                    tick++;
-                    Snapshot snap = sampler.Collect(processes);
-                    lock (gate) current = snap;
-                }
-                catch (Exception ex)
-                {
-                    Log("collect " + ex.GetType().Name + " " + ex.Message);
-                }
-                for (int i = 0; i < 5 && !stop; i++) Thread.Sleep(100);
-            }
-        }
-
-        static string SettingsDir()
-        {
-            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Glance");
-            Directory.CreateDirectory(dir);
-            return dir;
-        }
-
-        static string SettingsPath()
-        {
-            return Path.Combine(SettingsDir(), "window.txt");
-        }
-
-        static void Log(string msg)
-        {
-            try
-            {
-                File.AppendAllText(Path.Combine(SettingsDir(), "log.txt"),
-                    DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + " " + msg + Environment.NewLine, Encoding.UTF8);
-            }
-            catch { }
-        }
-
-        void LoadSettings()
-        {
-            try
-            {
-                string path = SettingsPath();
-                if (!File.Exists(path)) return;
-                string[] lines = File.ReadAllLines(path);
-                bool gotX = false, gotY = false;
-                foreach (string raw in lines)
-                {
-                    int eq = raw.IndexOf('=');
-                    if (eq <= 0) continue;
-                    string k = raw.Substring(0, eq);
-                    string v = raw.Substring(eq + 1);
-                    if (k == "X") { savedX = int.Parse(v, CultureInfo.InvariantCulture); gotX = true; }
-                    else if (k == "Y") { savedY = int.Parse(v, CultureInfo.InvariantCulture); gotY = true; }
-                    else if (k == "TopMost") wantTop = v == "1";
-                    else if (k == "ClickThrough") clickThrough = v == "1";
-                }
-                hasPos = gotX && gotY;
-            }
-            catch { }
-        }
-
-        void SaveSettings()
-        {
-            try
-            {
-                StringBuilder sb = new StringBuilder();
-                sb.Append("X=").Append(Location.X.ToString(CultureInfo.InvariantCulture)).Append('\n');
-                sb.Append("Y=").Append(Location.Y.ToString(CultureInfo.InvariantCulture)).Append('\n');
-                sb.Append("TopMost=").Append(TopMost ? "1" : "0").Append('\n');
-                sb.Append("ClickThrough=").Append(clickThrough ? "1" : "0").Append('\n');
-                File.WriteAllText(SettingsPath(), sb.ToString(), Encoding.UTF8);
-            }
-            catch { }
-        }
-
-        static bool IsAdmin()
-        {
-            try
-            {
-                WindowsIdentity id = WindowsIdentity.GetCurrent();
-                WindowsPrincipal principal = new WindowsPrincipal(id);
-                return principal.IsInRole(WindowsBuiltInRole.Administrator);
-            }
-            catch { return false; }
-        }
-
-        static string AutostartOffMarker()
-        {
-            return Path.Combine(SettingsDir(), "autostart-off");
-        }
-
-        static void RemoveRunKey()
-        {
-            try
-            {
-                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
-                {
-                    if (k != null) k.DeleteValue("Glance", false);
-                }
-            }
-            catch { }
-        }
-
-        static bool TaskExists()
-        {
-            try
-            {
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = "schtasks.exe";
-                psi.Arguments = "/Query /TN Glance";
-                psi.CreateNoWindow = true;
-                psi.UseShellExecute = false;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                Process p = Process.Start(psi);
-                if (p == null) return false;
-                p.StandardOutput.ReadToEnd();
-                p.StandardError.ReadToEnd();
-                if (!p.WaitForExit(5000))
-                {
-                    try { p.Kill(); } catch { }
-                    return false;
-                }
-                return p.ExitCode == 0;
-            }
-            catch { return false; }
-        }
-
-        static void MaintainAutostart()
-        {
-            try
-            {
-                if (File.Exists(AutostartOffMarker()))
-                {
-                    RemoveRunKey();
-                    return;
-                }
-                if (!TaskExists()) RunTaskScript(false);
-                if (TaskExists()) RemoveRunKey();
-            }
-            catch (Exception ex) { Log("task " + ex.GetType().Name + " " + ex.Message); }
-        }
-
-        static void RunTaskScript(bool off)
-        {
-            string script = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "register-task.ps1");
-            ProcessStartInfo psi = new ProcessStartInfo();
-            psi.FileName = "powershell.exe";
-            psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" -Exe \"" + Application.ExecutablePath + "\"" + (off ? " -Off" : "");
-            psi.CreateNoWindow = true;
-            psi.UseShellExecute = false;
-            Process p = Process.Start(psi);
-            if (p == null) return;
-            if (!p.WaitForExit(20000))
-            {
-                try { p.Kill(); } catch { }
-                Log("task timeout");
-                return;
-            }
-            if (p.ExitCode != 0) Log("task exit " + p.ExitCode.ToString(CultureInfo.InvariantCulture));
-        }
-
-        static bool IsAutostart()
-        {
-            if (IsAdmin()) return TaskExists();
-            try
-            {
-                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", false))
-                {
-                    if (k == null) return false;
-                    object v = k.GetValue("Glance");
-                    return v != null && v.ToString().IndexOf("Glance.exe", StringComparison.OrdinalIgnoreCase) >= 0;
-                }
-            }
-            catch { return false; }
-        }
-
-        static void SetAutostart(bool on)
-        {
-            try
-            {
-                if (IsAdmin())
-                {
-                    string marker = AutostartOffMarker();
-                    if (on)
-                    {
-                        if (File.Exists(marker)) File.Delete(marker);
-                        RunTaskScript(false);
-                        if (TaskExists()) RemoveRunKey();
-                    }
-                    else
-                    {
-                        File.WriteAllText(marker, "off", Encoding.UTF8);
-                        RunTaskScript(true);
-                        RemoveRunKey();
-                    }
-                    return;
-                }
-                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
-                {
-                    if (k == null) return;
-                    if (on) k.SetValue("Glance", "\"" + Application.ExecutablePath + "\"");
-                    else k.DeleteValue("Glance", false);
-                }
-            }
-            catch (Exception ex) { Log("autostart " + ex.Message); }
-        }
-
-        [DllImport("user32.dll")]
-        static extern uint GetDpiForWindow(IntPtr hwnd);
-
-        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
-        static extern IntPtr GetWindowLongPtrW(IntPtr hWnd, int nIndex);
-
-        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
-        static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-
-        [DllImport("user32.dll")]
-        static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
-
-        [DllImport("user32.dll")]
-        static extern bool UnregisterHotKey(IntPtr hWnd, int id);
-    }
-
     sealed class Sampler
     {
         ulong prevIdle, prevTotal;
@@ -1320,13 +89,16 @@ namespace Glance
                 s.DiskMBs = mbs;
             }
             double down, up;
-            string netName;
-            if (net.TrySample(out down, out up, out netName))
+            double linkMbps;
+            string netName, netId;
+            if (net.TrySample(out down, out up, out netName, out netId, out linkMbps))
             {
                 s.HasNet = true;
                 s.Down = down;
                 s.Up = up;
                 s.NetName = netName;
+                s.NetId = netId;
+                s.NetLinkMbps = linkMbps;
             }
             if (processes)
             {
@@ -1941,7 +713,10 @@ namespace Glance
     sealed class NetReader
     {
         Dictionary<string, long[]> prev = new Dictionary<string, long[]>();
-        Dictionary<string, string> names = new Dictionary<string, string>();
+        string previousId = "";
+        long displayedSpeed;
+        long pendingSpeed;
+        int pendingSamples;
         DateTime prevT;
         bool hasPrev;
             public readonly List<PidRate> Hot = new List<PidRate>();
@@ -1958,13 +733,16 @@ namespace Glance
             selfPid = Process.GetCurrentProcess().Id;
         }
 
-        public bool TrySample(out double down, out double up, out string name)
+        public bool TrySample(out double down, out double up, out string name, out string id, out double linkMbps)
         {
             down = 0;
             up = 0;
             name = "";
+            id = "";
+            linkMbps = 0;
             DateTime now = DateTime.UtcNow;
             Dictionary<string, long[]> cur = new Dictionary<string, long[]>();
+            Dictionary<string, NetworkInterface> interfaces = new Dictionary<string, NetworkInterface>();
             NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
             for (int i = 0; i < nics.Length; i++)
             {
@@ -1972,11 +750,12 @@ namespace Glance
                 if (nic.OperationalStatus != OperationalStatus.Up) continue;
                 if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
                 if (nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
-                string desc = (nic.Description ?? "").ToLowerInvariant();
-                if (desc.Contains("virtual") || desc.Contains("vmware") || desc.Contains("hyper-v") ||
-                    desc.Contains("bluetooth") || desc.Contains("loopback") || desc.Contains("pseudo") ||
-                    desc.Contains("vpn") || desc.Contains("wintun") || desc.Contains("tap-") ||
-                    desc.Contains("meta") || desc.Contains("radmin")) continue;
+                string label = (nic.Description + " " + nic.Name).ToLowerInvariant();
+                if (label.Contains("virtual") || label.Contains("vmware") || label.Contains("hyper-v") ||
+                    label.Contains("bluetooth") || label.Contains("loopback") || label.Contains("pseudo") ||
+                    label.Contains("vpn") || label.Contains("tunnel") || label.Contains("wintun") ||
+                    label.Contains("tap-") || label.Contains("meta") || label.Contains("radmin") ||
+                    label.Contains("wireguard") || label.Contains("tailscale") || label.Contains("zerotier")) continue;
                 long rx, tx;
                 try
                 {
@@ -1986,7 +765,7 @@ namespace Glance
                 }
                 catch { continue; }
                 cur[nic.Id] = new long[] { rx, tx };
-                names[nic.Id] = nic.Name;
+                interfaces[nic.Id] = nic;
             }
             if (!hasPrev)
             {
@@ -2008,7 +787,7 @@ namespace Glance
                 long ds = kv.Value[1] - old[1];
                 if (dr < 0) dr = 0;
                 if (ds < 0) ds = 0;
-                double score = dr + ds;
+                double score = (double)dr + ds;
                 if (score > best)
                 {
                     best = score;
@@ -2019,12 +798,53 @@ namespace Glance
             }
             prev = cur;
             prevT = now;
-            if (best < 0) return false;
+            if (best < 0)
+            {
+                previousId = "";
+                pendingSamples = 0;
+                return false;
+            }
+            if (best == 0 && cur.ContainsKey(previousId)) bestId = previousId;
+            NetworkInterface selected = interfaces[bestId];
             down = bestDown;
             up = bestUp;
-            string n;
-            name = names.TryGetValue(bestId, out n) ? n : "";
+            name = selected.Name;
+            id = bestId;
+            linkMbps = ReadLinkSpeed(selected, bestId == previousId);
+            previousId = bestId;
             return true;
+        }
+
+        double ReadLinkSpeed(NetworkInterface nic, bool sameNic)
+        {
+            long rawSpeed = 0;
+            try { rawSpeed = nic.Speed; }
+            catch { }
+            long speed = Math.Max(0, rawSpeed);
+            if (!sameNic || nic.NetworkInterfaceType != NetworkInterfaceType.Wireless80211 ||
+                speed == 0 || displayedSpeed == 0)
+            {
+                displayedSpeed = speed;
+                pendingSamples = 0;
+            }
+            else if (speed == displayedSpeed)
+            {
+                pendingSamples = 0;
+            }
+            else
+            {
+                if (speed != pendingSpeed)
+                {
+                    pendingSpeed = speed;
+                    pendingSamples = 0;
+                }
+                if (++pendingSamples == 3)
+                {
+                    displayedSpeed = speed;
+                    pendingSamples = 0;
+                }
+            }
+            return displayedSpeed / 1000000.0;
         }
 
         public void SampleFlows()
@@ -2718,34 +1538,259 @@ namespace Glance
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
         public string szExeFile;
     }
-}
 
-static class AppFonts
-{
-    static System.Drawing.Text.PrivateFontCollection collection;
-    static FontFamily family;
-
-    public static void Load()
+    public static class Autostart
     {
-        if (collection != null) return;
-        collection = new System.Drawing.Text.PrivateFontCollection();
-        string dir = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "fonts");
-        string regular = Path.Combine(dir, "Roboto-Regular.ttf");
-        string bold = Path.Combine(dir, "Roboto-Bold.ttf");
-        if (File.Exists(regular)) collection.AddFontFile(regular);
-        if (File.Exists(bold)) collection.AddFontFile(bold);
-        if (collection.Families != null && collection.Families.Length > 0) family = collection.Families[0];
+        public static bool IsAdmin()
+        {
+            try
+            {
+                WindowsIdentity id = WindowsIdentity.GetCurrent();
+                WindowsPrincipal principal = new WindowsPrincipal(id);
+                return principal.IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        static string AutostartOffMarker()
+        {
+            return Path.Combine(AppLog.DataDir(), "autostart-off");
+        }
+
+        public static void RemoveRunKey()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                {
+                    if (k != null) k.DeleteValue("Glance", false);
+                }
+            }
+            catch { }
+        }
+
+        public static bool TaskExists()
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = "schtasks.exe";
+                psi.Arguments = "/Query /TN Glance";
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+                    if (p.WaitForExit(5000)) return p.ExitCode == 0;
+                    try { p.Kill(); } catch { }
+                    return false;
+                }
+            }
+            catch { return false; }
+        }
+
+        public static void MaintainAutostart()
+        {
+            try
+            {
+                if (File.Exists(AutostartOffMarker()))
+                {
+                    RemoveRunKey();
+                    return;
+                }
+                if (!TaskExists()) RunTaskScript(false);
+                if (TaskExists()) RemoveRunKey();
+            }
+            catch (Exception ex) { AppLog.Write("task " + ex.GetType().Name + " " + ex.Message); }
+        }
+
+        public static void RunTaskScript(bool off)
+        {
+            string script = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "register-task.ps1");
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = "powershell.exe";
+            psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" -Exe \"" + Application.ExecutablePath + "\"" + (off ? " -Off" : "");
+            psi.CreateNoWindow = true;
+            psi.UseShellExecute = false;
+            using (Process p = Process.Start(psi))
+            {
+                if (p == null) return;
+                if (!p.WaitForExit(20000))
+                {
+                    try { p.Kill(); } catch { }
+                    AppLog.Write("task timeout");
+                    return;
+                }
+                if (p.ExitCode != 0) AppLog.Write("task exit " + p.ExitCode.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+
+        public static bool IsAutostart()
+        {
+            if (IsAdmin()) return TaskExists();
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", false))
+                {
+                    if (k == null) return false;
+                    object v = k.GetValue("Glance");
+                    return v != null && v.ToString().IndexOf("Glance.exe", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        public static void SetAutostart(bool on)
+        {
+            try
+            {
+                if (IsAdmin())
+                {
+                    string marker = AutostartOffMarker();
+                    if (on)
+                    {
+                        if (File.Exists(marker)) File.Delete(marker);
+                        RunTaskScript(false);
+                        if (TaskExists()) RemoveRunKey();
+                    }
+                    else
+                    {
+                        File.WriteAllText(marker, "off", Encoding.UTF8);
+                        RunTaskScript(true);
+                        RemoveRunKey();
+                    }
+                    return;
+                }
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                {
+                    if (k == null) return;
+                    if (on) k.SetValue("Glance", "\"" + Application.ExecutablePath + "\"");
+                    else k.DeleteValue("Glance", false);
+                }
+            }
+            catch (Exception ex) { AppLog.Write("autostart " + ex.Message); }
+        }
     }
 
-    public static Font Make(float px, FontStyle style)
+    public static class ScreenHelper
     {
-        Load();
-        if (family != null)
+        public static Screen LeftScreen()
         {
-            FontStyle use = style;
-            if (!family.IsStyleAvailable(use)) use = FontStyle.Regular;
-            return new Font(family, px, use, GraphicsUnit.Pixel);
+            Screen best = Screen.PrimaryScreen;
+            foreach (Screen screen in Screen.AllScreens)
+                if (best == null || screen.Bounds.Left < best.Bounds.Left) best = screen;
+            return best;
         }
-        return new Font("Segoe UI", px, style, GraphicsUnit.Pixel);
+
+        public static Screen RightScreen()
+        {
+            Screen best = Screen.PrimaryScreen;
+            foreach (Screen screen in Screen.AllScreens)
+                if (best == null || screen.Bounds.Right > best.Bounds.Right) best = screen;
+            return best;
+        }
+
+        public static Screen FindMonitor(string deviceName)
+        {
+            if (!string.IsNullOrEmpty(deviceName))
+                foreach (Screen screen in Screen.AllScreens)
+                    if (string.Equals(screen.DeviceName, deviceName, StringComparison.OrdinalIgnoreCase)) return screen;
+            return LeftScreen();
+        }
+
+        public static Rectangle ComputeAnchoredBounds(Screen screen, DockEdge edge, Size size, double offsetFrac, int margin)
+        {
+            Rectangle area = screen.WorkingArea;
+            int width = Math.Max(0, Math.Min(size.Width, area.Width));
+            int height = Math.Max(0, Math.Min(size.Height, area.Height));
+            int xTravel = area.Width - width;
+            int yTravel = area.Height - height;
+            int xMargin = Math.Min(Math.Max(margin, 0), xTravel);
+            int yMargin = Math.Min(Math.Max(margin, 0), yTravel);
+            double frac = double.IsNaN(offsetFrac) ? 0.28 : ClampFraction(offsetFrac);
+            int x = area.Left + (int)Math.Round(xTravel * frac);
+            int y = area.Top + (int)Math.Round(yTravel * frac);
+            switch (edge)
+            {
+                case DockEdge.Right:
+                    x = area.Right - width - xMargin;
+                    break;
+                case DockEdge.Top:
+                    y = area.Top + yMargin;
+                    break;
+                case DockEdge.TopRight:
+                    x = area.Right - width - xMargin;
+                    y = area.Top + yMargin;
+                    break;
+                case DockEdge.BottomRight:
+                    x = area.Right - width - xMargin;
+                    y = area.Bottom - height - yMargin;
+                    break;
+                case DockEdge.TopLeft:
+                    x = area.Left + xMargin;
+                    y = area.Top + yMargin;
+                    break;
+                case DockEdge.BottomLeft:
+                    x = area.Left + xMargin;
+                    y = area.Bottom - height - yMargin;
+                    break;
+                default:
+                    x = area.Left + xMargin;
+                    break;
+            }
+            return new Rectangle(x, y, width, height);
+        }
+
+        public static DockEdge SnapEdge(Point formCenter, Size formSize, Screen screen, int snapTol,
+            out double offsetFrac, out bool snapped)
+        {
+            Rectangle area = screen.WorkingArea;
+            int width = Math.Max(0, Math.Min(formSize.Width, area.Width));
+            int height = Math.Max(0, Math.Min(formSize.Height, area.Height));
+            int x = formCenter.X - formSize.Width / 2;
+            int y = formCenter.Y - formSize.Height / 2;
+            int left = Math.Abs(x - area.Left);
+            int right = Math.Abs(x + formSize.Width - area.Right);
+            int top = Math.Abs(y - area.Top);
+            int bottom = Math.Abs(y + formSize.Height - area.Bottom);
+            bool onLeft = left <= right;
+            int side = Math.Min(left, right);
+            bool onTop = top <= bottom;
+            int vertical = Math.Min(top, bottom);
+
+            if (side <= snapTol && vertical <= snapTol)
+            {
+                snapped = true;
+                offsetFrac = 0;
+                if (onTop) return onLeft ? DockEdge.TopLeft : DockEdge.TopRight;
+                return onLeft ? DockEdge.BottomLeft : DockEdge.BottomRight;
+            }
+
+            snapped = Math.Min(side, top) <= snapTol;
+            if (top < side)
+            {
+                offsetFrac = width == area.Width ? 0 : ClampFraction((double)(x - area.Left) / (area.Width - width));
+                return DockEdge.Top;
+            }
+            offsetFrac = height == area.Height ? 0 : ClampFraction((double)(y - area.Top) / (area.Height - height));
+            return onLeft ? DockEdge.Left : DockEdge.Right;
+        }
+
+        static double ClampFraction(double fraction)
+        {
+            return Math.Max(0, Math.Min(1, fraction));
+        }
+
+        public static string FormatSpeedLimit(double mbps)
+        {
+            if (!(mbps > 0) || double.IsInfinity(mbps)) return "неизвестно";
+            CultureInfo russian = CultureInfo.GetCultureInfo("ru-RU");
+            if (mbps >= 1000) return string.Format(russian, "{0:0.#} Гбит/с", mbps / 1000);
+            return string.Format(russian, "{0:0} Мбит/с", mbps);
+        }
     }
 }

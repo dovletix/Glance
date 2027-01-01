@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
-    [switch]$Off
+    [switch]$Off,
+    [string]$User
 )
 $ErrorActionPreference = "Stop"
 $log = Join-Path $env:LOCALAPPDATA "Glance\task-setup.txt"
@@ -10,7 +11,12 @@ try {
         Set-Content -Path $log -Value "off" -Encoding UTF8
         exit 0
     }
-    $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ([string]::IsNullOrWhiteSpace($User)) {
+        $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    }
+    else {
+        $who = $User.Trim()
+    }
     $action = New-ScheduledTaskAction -Execute $Exe
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $who
     $trigger.Delay = "PT5S"
