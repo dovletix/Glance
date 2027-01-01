@@ -5,4 +5,5 @@ task-setup.txt
 preview.png
 installer/obj/
 installer/dist/
+installer/.wix/
 *.msi
